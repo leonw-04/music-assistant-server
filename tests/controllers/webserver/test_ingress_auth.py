@@ -347,16 +347,15 @@ async def test_ingress_links_a_username_match_keeping_its_role(
     "headers",
     [
         {},
-        {"X-Remote-User-ID": "ha_alice"},
         {"X-Remote-User-Name": "Alice"},
     ],
-    ids=["no_headers", "no_username", "no_user_id"],
+    ids=["no_headers", "no_user_id"],
 )
-async def test_ingress_without_both_user_headers_authenticates_no_user(
+async def test_ingress_without_user_id_authenticates_no_user(
     auth_manager: AuthenticationManager, headers: dict[str, str]
 ) -> None:
     """
-    An Ingress request missing either user header authenticates nobody.
+    An Ingress request without a Home Assistant user ID authenticates nobody.
 
     :param headers: The incomplete set of ingress headers on the request.
     """
@@ -364,6 +363,57 @@ async def test_ingress_without_both_user_headers_authenticates_no_user(
         user = await get_authenticated_user(request)
 
     assert user is None
+
+
+async def test_ingress_without_username_uses_verified_user_id_as_fallback(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """
+    A verified Home Assistant user without a username can sign in using their user ID.
+
+    :param auth_manager: The authentication manager used for the sign-in.
+    """
+    mass = auth_manager.mass
+    hass_provider = _ready_hass_provider(
+        mass, "ha_alice", admin=True, details=(None, "Alice from HA", None)
+    )
+    headers = {
+        "X-Remote-User-ID": "ha_alice",
+        "X-Remote-User-Display-Name": "Alice from Ingress",
+    }
+
+    with _ingress_request(mass, headers, hass_provider=hass_provider) as request:
+        user = await get_authenticated_user(request)
+
+    assert user is not None
+    assert user.username == "ha_alice"
+    assert user.display_name == "Alice from HA"
+    linked = await auth_manager.get_user_by_provider_link(
+        AuthProviderType.HOME_ASSISTANT, "ha_alice"
+    )
+    assert linked is not None
+    assert linked.user_id == user.user_id
+
+
+async def test_ingress_refuses_an_unrecognized_user_id_without_username(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """
+    An unknown Home Assistant user ID is not trusted just because the username is absent.
+
+    :param auth_manager: The authentication manager used for the sign-in.
+    """
+    mass = auth_manager.mass
+    hass_provider = _ready_hass_provider(mass, "ha_someone_else", admin=False)
+    headers = {"X-Remote-User-ID": "ha_alice"}
+    user_count = len(await auth_manager.list_users())
+
+    with _ingress_request(mass, headers, hass_provider=hass_provider) as request:
+        user = await get_authenticated_user(request)
+
+    assert user is None
+    assert len(await auth_manager.list_users()) == user_count
+    assert await _get_ha_link(auth_manager, "ha_alice") is None
 
 
 async def test_a_non_ingress_request_ignores_the_ingress_headers(

@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Final, Self, cast
 
 from music_assistant_models.auth import AuthProviderType, Scope, User, UserRole
 from music_assistant_models.errors import (
+    AuthenticationFailed,
     InsufficientPermissions,
     InvalidDataError,
     UserNotFoundError,
@@ -22,7 +23,11 @@ from music_assistant.constants import (
     MASS_LOGGER_NAME,
 )
 
-from .auth_providers import get_ha_user_details, get_or_create_ha_user
+from .auth_providers import (
+    get_ha_user_details,
+    get_ha_user_role,
+    get_or_create_ha_user,
+)
 
 LOGGER = logging.getLogger(f"{MASS_LOGGER_NAME}.auth")
 
@@ -174,27 +179,32 @@ async def resolve_ingress_user(mass: MusicAssistant, headers: Mapping[str, str])
     ingress_username = headers.get("X-Remote-User-Name")
     ingress_display_name = headers.get("X-Remote-User-Display-Name")
 
-    # Require all Ingress headers to be present for security
-    if not (ingress_user_id and ingress_username):
+    # The Home Assistant user ID is the stable identity; some auth providers do not supply
+    # a username at all.
+    if not ingress_user_id:
         return None
 
     ha_username, ha_display_name, avatar_url = await get_ha_user_details(mass, ingress_user_id)
     linked_user = await mass.webserver.auth.get_user_by_provider_link(
         AuthProviderType.HOME_ASSISTANT, ingress_user_id, include_disabled=True
     )
-    # an account not linked yet may only be matched or created under a username HA confirms
+    # If there is no existing link or HA-confirmed username, verify the ID against HA's
+    # authenticated user list before using it as the Music Assistant username fallback.
     if linked_user is None and ha_username is None:
-        LOGGER.warning(
-            "Refused Home Assistant Ingress sign-in for %s: "
-            "Home Assistant could not confirm the user",
-            ingress_username,
-        )
-        return None
-    # Ingress users are created on first sign-in, as HA already authenticated them
+        try:
+            await get_ha_user_role(mass, ingress_user_id)
+        except AuthenticationFailed:
+            LOGGER.warning(
+                "Refused Home Assistant Ingress sign-in for %s: "
+                "Home Assistant could not confirm the user",
+                ingress_username or ingress_user_id,
+            )
+            return None
+    # Ingress users are created on first sign-in, as HA already authenticated them.
     user = await get_or_create_ha_user(
         mass,
         ingress_user_id,
-        ha_username or ingress_username,
+        ha_username or ingress_username or ingress_user_id,
         ha_display_name or ingress_display_name,
         avatar_url,
         allow_create=True,
